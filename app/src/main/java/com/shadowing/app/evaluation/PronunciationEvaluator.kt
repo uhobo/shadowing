@@ -118,6 +118,9 @@ object AzurePronunciationProtocol {
     fun normalizeRegion(rawRegion: String): String =
         rawRegion.trim().lowercase().replace(Regex("[^a-z0-9]"), "").ifEmpty { "eastus" }
 
+    fun buildWavRequestBody(wavBytes: ByteArray): okhttp3.RequestBody =
+        wavBytes.toRequestBody("audio/wav; codecs=\"audio/pcm\"; samplerate=16000".toMediaType())
+
     fun parseResponseJson(jsonString: String): PronunciationResult {
         val parsed = json.decodeFromString<AzureSpeechResponse>(jsonString)
         val best = parsed.nBest.firstOrNull()
@@ -183,7 +186,7 @@ class AzurePronunciationEvaluator(
             val region = AzurePronunciationProtocol.normalizeRegion(settings.azureRegion)
             val url = "https://$region.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=en-US&format=detailed"
             val assessmentHeader = AzurePronunciationProtocol.buildHeaderBase64(referenceText)
-            val requestBody = wavBytes.toRequestBody("audio/wav; codecs=audio/pcm; samplerate=16000".toMediaType())
+            val requestBody = AzurePronunciationProtocol.buildWavRequestBody(wavBytes)
 
             val request = Request.Builder()
                 .url(url)
@@ -215,7 +218,7 @@ class AzurePronunciationEvaluator(
                 .addHeader("Ocp-Apim-Subscription-Key", cleanKey)
                 .addHeader("Pronunciation-Assessment", assessmentHeader)
                 .addHeader("Accept", "application/json")
-                .post(silentWav.toRequestBody("audio/wav; codecs=audio/pcm; samplerate=16000".toMediaType()))
+                .post(AzurePronunciationProtocol.buildWavRequestBody(silentWav))
                 .build()
 
             val body = executeCancellable(httpClient.newCall(request), region)

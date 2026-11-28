@@ -129,4 +129,11 @@ class PronunciationEvaluatorTest {
         assertEquals("eastus2", AzurePronunciationProtocol.normalizeRegion(" East US 2 "))
         assertEquals("eastus", AzurePronunciationProtocol.normalizeRegion("   "))
     }
+
+    @Test
+    fun test_buildWavRequestBody_createsValidOkHttpMediaTypeWithoutSlashException() {
+        val body = AzurePronunciationProtocol.buildWavRequestBody(ByteArray(44))
+        val mediaType = body.contentType().toString()
+        assertTrue("Expected audio/wav media type, got: $mediaType", mediaType.startsWith("audio/wav"))
+    }
 }
