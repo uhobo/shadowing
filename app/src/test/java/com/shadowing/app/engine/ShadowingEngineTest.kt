@@ -563,4 +563,33 @@ class ShadowingEngineTest {
         assertTrue("Expected short single-word trailing silence <= 950ms, got $observedTrailingSilences", observedTrailingSilences.first() <= 950L)
         engine.dispatch(ShadowingAction.Pause)
     }
+
+    @Test
+    fun test_httpAuthOrBadRequestError_surfacesExactAzureErrorWithoutMisleadingOfflineMessage() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val tts = FakeTts()
+        val recorder = FakeRecorder()
+        val evaluator = FakeEvaluator()
+        val settings = MutableStateFlow(ShadowingSettings(accuracyThreshold = 80, useMockEvaluator = false))
+
+        evaluator.queuedResults.add(
+            Result.failure(
+                com.shadowing.app.evaluation.AzureApiException(
+                    statusCode = 401,
+                    message = "Azure HTTP 401 (eastus): Check API Key and Region in Settings"
+                )
+            )
+        )
+
+        val engine = ShadowingEngine(scope, tts, recorder, evaluator, settings)
+        engine.loadSession(1L, "Test Doc", listOf("Hello world."))
+        engine.dispatch(ShadowingAction.StartOrResume)
+        advanceUntilIdle()
+
+        // Should NOT retry a 401 auth/region error or claim the phone is "Offline"
+        assertEquals(1, evaluator.evaluatedReferences.size)
+        assertEquals(EnginePhase.PAUSED, engine.uiState.value.phase)
+        assertTrue(engine.uiState.value.statusMessage.contains("401"))
+    }
 }

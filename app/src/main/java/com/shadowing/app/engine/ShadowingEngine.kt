@@ -261,8 +261,24 @@ class ShadowingEngine(
         referenceText: String,
         speechRate: Float
     ): PronunciationResult? {
-        val firstAttempt = evaluator.evaluate(wavBytes, referenceText).getOrNull()
-        if (firstAttempt != null) return firstAttempt
+        val firstOutcome = evaluator.evaluate(wavBytes, referenceText)
+        firstOutcome.getOrNull()?.let { return it }
+
+        val firstError = firstOutcome.exceptionOrNull()
+        if (firstError is com.shadowing.app.evaluation.AzureApiException) {
+            // Non-network API / Key / Region error: show exact message immediately without fake "Offline" retry!
+            val msg = firstError.message
+            _uiState.update {
+                it.copy(
+                    phase = EnginePhase.PAUSED,
+                    activeWordStart = null,
+                    activeWordEnd = null,
+                    statusMessage = msg
+                )
+            }
+            tts.speak("Azure configuration error. Please check your API key and region in Settings.", speechRate)
+            return null
+        }
 
         // Spec §8 Builder Call #4: on network error, announce "Connection lost, retrying" once and retry captured WAV
         _uiState.update {
@@ -275,16 +291,18 @@ class ShadowingEngine(
         }
         tts.speak("Connection lost, retrying.", speechRate)
 
-        val secondAttempt = evaluator.evaluate(wavBytes, referenceText).getOrNull()
-        if (secondAttempt != null) return secondAttempt
+        val secondOutcome = evaluator.evaluate(wavBytes, referenceText)
+        secondOutcome.getOrNull()?.let { return it }
 
+        val secondError = secondOutcome.exceptionOrNull()
+        val detail = secondError?.message?.take(80) ?: "No internet"
         // Failed twice -> announce offline escape hatch and pause without crashing
         _uiState.update {
             it.copy(
                 phase = EnginePhase.PAUSED,
                 activeWordStart = null,
                 activeWordEnd = null,
-                statusMessage = "Offline, press Next to skip or Pause"
+                statusMessage = "Offline ($detail) — press Next to skip or Pause"
             )
         }
         tts.speak("Offline, press Next to skip or Pause.", speechRate)

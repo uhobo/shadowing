@@ -14,6 +14,53 @@ class PronunciationEvaluatorTest {
         assertTrue(decoded.contains("\"ReferenceText\":\"The phenomenon was thoroughly studied.\""))
         assertTrue(decoded.contains("\"Granularity\":\"Phoneme\""))
         assertTrue(decoded.contains("\"GradingSystem\":\"HundredMark\""))
+        assertTrue("Expected EnableMiscue string \"True\" for REST API, got: $decoded", decoded.contains("\"EnableMiscue\":\"True\""))
+    }
+
+    @Test
+    fun test_parseResponseJson_parsesFlatRestApiFieldsFromMicrosoftLearnSpec() {
+        val flatRestJson = """
+            {
+              "RecognitionStatus": "Success",
+              "Offset": 700000,
+              "Duration": 8400000,
+              "DisplayText": "Good morning.",
+              "SNR": 38.76819,
+              "NBest": [
+                {
+                  "Confidence": 0.98503506,
+                  "Lexical": "good morning",
+                  "Display": "Good morning.",
+                  "AccuracyScore": 96.0,
+                  "FluencyScore": 98.0,
+                  "CompletenessScore": 100.0,
+                  "PronScore": 95.1,
+                  "Words": [
+                    {
+                      "Word": "good",
+                      "AccuracyScore": 94.0,
+                      "ErrorType": "None"
+                    },
+                    {
+                      "Word": "morning",
+                      "AccuracyScore": 62.0,
+                      "ErrorType": "Mispronunciation"
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val result = AzurePronunciationProtocol.parseResponseJson(flatRestJson)
+        assertEquals(96, result.accuracyScore)
+        assertEquals(98, result.fluencyScore)
+        assertEquals(2, result.words.size)
+        assertEquals("good", result.words[0].word)
+        assertEquals(94, result.words[0].accuracyScore)
+        assertEquals("morning", result.words[1].word)
+        assertEquals(62, result.words[1].accuracyScore)
+        assertEquals("Mispronunciation", result.words[1].errorType)
     }
 
     @Test

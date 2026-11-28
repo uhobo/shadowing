@@ -1,5 +1,6 @@
 package com.shadowing.app.evaluation
 
+import com.shadowing.app.audio.WavEncoder
 import com.shadowing.app.domain.model.PhonemeAssessment
 import com.shadowing.app.domain.model.PronunciationResult
 import com.shadowing.app.domain.model.ShadowingSettings
@@ -24,6 +25,11 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 
+class AzureApiException(
+    val statusCode: Int,
+    override val message: String
+) : Exception(message)
+
 interface PronunciationEvaluator {
     suspend fun evaluate(wavBytes: ByteArray, referenceText: String): Result<PronunciationResult>
 }
@@ -32,6 +38,7 @@ object AzurePronunciationProtocol {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        isLenient = true
     }
 
     @Serializable
@@ -40,7 +47,8 @@ object AzurePronunciationProtocol {
         @SerialName("GradingSystem") val gradingSystem: String = "HundredMark",
         @SerialName("Granularity") val granularity: String = "Phoneme",
         @SerialName("Dimension") val dimension: String = "Comprehensive",
-        @SerialName("EnableMiscue") val enableMiscue: Boolean = true
+        // Azure REST API parses Pronunciation-Assessment header values as strings ("True" / "False")
+        @SerialName("EnableMiscue") val enableMiscue: String = "True"
     )
 
     @Serializable
@@ -53,6 +61,12 @@ object AzurePronunciationProtocol {
     @Serializable
     private data class AzureNBestEntry(
         @SerialName("Display") val display: String = "",
+        // Flat REST API fields (per Microsoft Learn rest-speech-to-text-short)
+        @SerialName("AccuracyScore") val accuracyScore: Double? = null,
+        @SerialName("FluencyScore") val fluencyScore: Double? = null,
+        @SerialName("CompletenessScore") val completenessScore: Double? = null,
+        @SerialName("PronScore") val pronScore: Double? = null,
+        // Nested SDK-style fallback fields
         @SerialName("PronunciationAssessment") val pronunciationAssessment: AzureScoreSummary? = null,
         @SerialName("Words") val words: List<AzureWordEntry> = emptyList()
     )
@@ -61,12 +75,17 @@ object AzurePronunciationProtocol {
     private data class AzureScoreSummary(
         @SerialName("AccuracyScore") val accuracyScore: Double = 0.0,
         @SerialName("FluencyScore") val fluencyScore: Double = 0.0,
-        @SerialName("CompletenessScore") val completenessScore: Double = 0.0
+        @SerialName("CompletenessScore") val completenessScore: Double = 0.0,
+        @SerialName("PronScore") val pronScore: Double = 0.0
     )
 
     @Serializable
     private data class AzureWordEntry(
         @SerialName("Word") val word: String = "",
+        // Flat REST API fields
+        @SerialName("AccuracyScore") val accuracyScore: Double? = null,
+        @SerialName("ErrorType") val errorType: String? = null,
+        // Nested SDK-style fallback fields
         @SerialName("PronunciationAssessment") val pronunciationAssessment: AzureWordScore? = null,
         @SerialName("Phonemes") val phonemes: List<AzurePhonemeEntry> = emptyList()
     )
@@ -80,6 +99,9 @@ object AzurePronunciationProtocol {
     @Serializable
     private data class AzurePhonemeEntry(
         @SerialName("Phoneme") val phoneme: String = "",
+        // Flat REST API field
+        @SerialName("AccuracyScore") val accuracyScore: Double? = null,
+        // Nested SDK-style fallback field
         @SerialName("PronunciationAssessment") val pronunciationAssessment: AzurePhonemeScore? = null
     )
 
@@ -94,23 +116,29 @@ object AzurePronunciationProtocol {
     }
 
     fun normalizeRegion(rawRegion: String): String =
-        rawRegion.trim().lowercase().replace(Regex("\\s+"), "").ifEmpty { "eastus" }
+        rawRegion.trim().lowercase().replace(Regex("[^a-z0-9]"), "").ifEmpty { "eastus" }
 
     fun parseResponseJson(jsonString: String): PronunciationResult {
         val parsed = json.decodeFromString<AzureSpeechResponse>(jsonString)
         val best = parsed.nBest.firstOrNull()
         val summary = best?.pronunciationAssessment
 
+        val sentenceAccuracy = best?.accuracyScore ?: summary?.accuracyScore ?: 0.0
+        val sentenceFluency = best?.fluencyScore ?: summary?.fluencyScore ?: 0.0
+        val sentenceCompleteness = best?.completenessScore ?: summary?.completenessScore ?: 0.0
+
         val words = best?.words?.map { wordEntry ->
-            val wordScore = wordEntry.pronunciationAssessment
+            val wordAcc = wordEntry.accuracyScore ?: wordEntry.pronunciationAssessment?.accuracyScore ?: 0.0
+            val wordErr = wordEntry.errorType ?: wordEntry.pronunciationAssessment?.errorType ?: "None"
             WordAssessment(
                 word = wordEntry.word,
-                accuracyScore = (wordScore?.accuracyScore ?: 0.0).roundToInt(),
-                errorType = wordScore?.errorType ?: "None",
+                accuracyScore = wordAcc.roundToInt(),
+                errorType = wordErr,
                 phonemes = wordEntry.phonemes.map { p ->
+                    val pAcc = p.accuracyScore ?: p.pronunciationAssessment?.accuracyScore ?: 0.0
                     PhonemeAssessment(
                         phoneme = p.phoneme,
-                        accuracyScore = (p.pronunciationAssessment?.accuracyScore ?: 0.0).roundToInt()
+                        accuracyScore = pAcc.roundToInt()
                     )
                 }
             )
@@ -118,9 +146,9 @@ object AzurePronunciationProtocol {
 
         return PronunciationResult(
             recognizedText = parsed.displayText.ifBlank { best?.display.orEmpty() },
-            accuracyScore = (summary?.accuracyScore ?: 0.0).roundToInt(),
-            fluencyScore = (summary?.fluencyScore ?: 0.0).roundToInt(),
-            completenessScore = (summary?.completenessScore ?: 0.0).roundToInt(),
+            accuracyScore = sentenceAccuracy.roundToInt(),
+            fluencyScore = sentenceFluency.roundToInt(),
+            completenessScore = sentenceCompleteness.roundToInt(),
             words = words
         )
     }
@@ -144,8 +172,12 @@ class AzurePronunciationEvaluator(
                     threshold = settings.accuracyThreshold
                 ).evaluate(wavBytes, referenceText).getOrThrow()
             }
-            if (settings.azureApiKey.isBlank()) {
-                throw IllegalStateException("Azure Speech API key is required when Demo Scorer is disabled")
+            val cleanKey = settings.azureApiKey.trim()
+            if (cleanKey.isEmpty()) {
+                throw AzureApiException(
+                    statusCode = 401,
+                    message = "Azure API Key is empty (Enable Demo Mode or paste Key in Settings)"
+                )
             }
 
             val region = AzurePronunciationProtocol.normalizeRegion(settings.azureRegion)
@@ -155,13 +187,13 @@ class AzurePronunciationEvaluator(
 
             val request = Request.Builder()
                 .url(url)
-                .addHeader("Ocp-Apim-Subscription-Key", settings.azureApiKey.trim())
+                .addHeader("Ocp-Apim-Subscription-Key", cleanKey)
                 .addHeader("Pronunciation-Assessment", assessmentHeader)
                 .addHeader("Accept", "application/json")
                 .post(requestBody)
                 .build()
 
-            val bodyString = executeCancellable(httpClient.newCall(request))
+            val bodyString = executeCancellable(httpClient.newCall(request), region)
             AzurePronunciationProtocol.parseResponseJson(bodyString)
         }
     }
@@ -173,22 +205,26 @@ class AzurePronunciationEvaluator(
                 throw IllegalArgumentException("API Key is empty. Paste KEY 1 from Azure Portal.")
             }
             val region = AzurePronunciationProtocol.normalizeRegion(rawRegion)
-            val url = "https://$region.api.cognitive.microsoft.com/sts/v1.0/issueToken"
+
+            // Test the actual Pronunciation Assessment STT endpoint end-to-end with a short silent WAV
+            val silentWav = WavEncoder.encodePcm16MonoToWav(ShortArray(3200), sampleRate = 16000)
+            val url = "https://$region.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=en-US&format=detailed"
+            val assessmentHeader = AzurePronunciationProtocol.buildHeaderBase64("test")
             val request = Request.Builder()
                 .url(url)
                 .addHeader("Ocp-Apim-Subscription-Key", cleanKey)
-                .post(ByteArray(0).toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                .addHeader("Pronunciation-Assessment", assessmentHeader)
+                .addHeader("Accept", "application/json")
+                .post(silentWav.toRequestBody("audio/wav; codecs=audio/pcm; samplerate=16000".toMediaType()))
                 .build()
 
-            val token = executeCancellable(httpClient.newCall(request))
-            if (token.isBlank()) {
-                throw IOException("Empty token response from Azure ($region)")
-            }
-            "Azure Key Verified for region '$region'!"
+            val body = executeCancellable(httpClient.newCall(request), region)
+            AzurePronunciationProtocol.parseResponseJson(body)
+            "Azure Pronunciation Endpoint Verified ($region)!"
         }
     }
 
-    private suspend fun executeCancellable(call: Call): String =
+    private suspend fun executeCancellable(call: Call, region: String): String =
         suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation {
                 runCatching { call.cancel() }
@@ -203,7 +239,11 @@ class AzurePronunciationEvaluator(
                         val body = resp.body?.string().orEmpty()
                         if (!resp.isSuccessful) {
                             if (cont.isActive) {
-                                cont.resumeWithException(IOException("Azure Speech HTTP ${resp.code}: $body"))
+                                val hint = when (resp.code) {
+                                    401, 403 -> "Azure HTTP ${resp.code} ($region): Invalid Key or wrong Region in Settings"
+                                    else -> "Azure HTTP ${resp.code} ($region): ${body.take(120)}"
+                                }
+                                cont.resumeWithException(AzureApiException(resp.code, hint))
                             }
                         } else if (cont.isActive) {
                             cont.resume(body)
