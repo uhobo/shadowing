@@ -53,6 +53,8 @@ enum class EnginePhase {
     PAUSED
 }
 
+const val LEVEL_UP_STREAK_TARGET = 10
+
 data class ShadowingUiState(
     val documentId: Long = 0L,
     val documentTitle: String = "",
@@ -67,7 +69,11 @@ data class ShadowingUiState(
     val failedWords: Set<String> = emptySet(),
     val statusMessage: String = "Ready to start",
     val activeWordStart: Int? = null,
-    val activeWordEnd: Int? = null
+    val activeWordEnd: Int? = null,
+    val consecutivePasses: Int = 0,
+    val triesLeftToNextLevel: Int = LEVEL_UP_STREAK_TARGET,
+    val currentWordsPerTurn: Int = 28,
+    val isLevelProgressionActive: Boolean = false
 )
 
 sealed interface ShadowingAction {

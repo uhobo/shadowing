@@ -81,6 +81,14 @@ object ShadowingAppContainer {
                 settingsFlow = settingsRepository.settingsFlow,
                 onProgressSaved = { docId, index ->
                     database.updateProgress(docId, index)
+                },
+                onLevelUpMaxWords = { newMaxWords ->
+                    settingsRepository.updateSettings {
+                        it.copy(
+                            useDefaultSentenceLength = false,
+                            maxWordsPerSentence = newMaxWords
+                        )
+                    }
                 }
             )
             appScope.launch {

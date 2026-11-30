@@ -22,6 +22,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -268,6 +269,65 @@ fun PracticeDrivingScreen(
                         Text(
                             text = "Last Accuracy Score: $score% (Required: ${uiState.accuracyThreshold}%)",
                             style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    val streakTarget = com.shadowing.app.domain.model.LEVEL_UP_STREAK_TARGET
+                    if (uiState.isLevelProgressionActive) {
+                        val currentWordsLabel = if (uiState.currentWordsPerTurn == 1) "1 word" else "${uiState.currentWordsPerTurn} words"
+                        val nextWordsLabel = "${uiState.currentWordsPerTurn + 1} words"
+                        val triesWord = if (uiState.triesLeftToNextLevel == 1) "try" else "tries"
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Level: $currentWordsLabel",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "${uiState.triesLeftToNextLevel} $triesWord left → $nextWordsLabel",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { (uiState.consecutivePasses.toFloat() / streakTarget.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Streak: ${uiState.consecutivePasses} / $streakTarget consecutive passes (resets on fail)",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Streak: ${uiState.consecutivePasses} / $streakTarget",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Set custom word count in Settings for Level-Up",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { (uiState.consecutivePasses.toFloat() / streakTarget.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
                         )
                     }
                 }

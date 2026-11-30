@@ -592,4 +592,117 @@ class ShadowingEngineTest {
         assertEquals(EnginePhase.PAUSED, engine.uiState.value.phase)
         assertTrue(engine.uiState.value.statusMessage.contains("401"))
     }
+
+    @Test
+    fun test_tenConsecutivePasses_increasesWordsPerTurnByOneAndPreservesWordPosition() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val tts = FakeTts()
+        val evaluator = FakeEvaluator()
+        val settings = MutableStateFlow(
+            ShadowingSettings(
+                accuracyThreshold = 80,
+                useDefaultSentenceLength = false,
+                maxWordsPerSentence = 1
+            )
+        )
+
+        var leveledUpTo: Int? = null
+        val pauseAfter10Gate = CompletableDeferred<RecordingOutcome>()
+        var callCount = 0
+        val recorder = object : MicRecorder {
+            override suspend fun recordUtterance(trailingSilenceMs: Long, maxDurationMs: Long): RecordingOutcome {
+                callCount++
+                return if (callCount <= 10) {
+                    RecordingOutcome.Captured(ByteArray(16), 300L)
+                } else {
+                    pauseAfter10Gate.await()
+                }
+            }
+        }
+
+        val engine = ShadowingEngine(
+            scope = scope,
+            tts = tts,
+            recorder = recorder,
+            evaluator = evaluator,
+            settingsFlow = settings,
+            onLevelUpMaxWords = { newMax ->
+                leveledUpTo = newMax
+                settings.value = settings.value.copy(maxWordsPerSentence = newMax)
+            }
+        )
+
+        val rawDoc = listOf("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14.")
+        engine.loadSession(1L, "Progression Doc", rawDoc)
+
+        assertEquals(1, engine.uiState.value.currentWordsPerTurn)
+        assertEquals(0, engine.uiState.value.consecutivePasses)
+        assertEquals(10, engine.uiState.value.triesLeftToNextLevel)
+
+        engine.dispatch(ShadowingAction.StartOrResume)
+        advanceUntilIdle()
+
+        // After 10 consecutive passes: leveled up from 1 word -> 2 words, counter reset to 10 tries left,
+        // and current prompt starts seamlessly at "w11 w12"!
+        assertEquals(2, leveledUpTo)
+        assertEquals(2, engine.uiState.value.currentWordsPerTurn)
+        assertEquals(0, engine.uiState.value.consecutivePasses)
+        assertEquals(10, engine.uiState.value.triesLeftToNextLevel)
+        assertEquals("w11 w12", engine.uiState.value.currentSentence)
+        engine.dispatch(ShadowingAction.Pause)
+    }
+
+    @Test
+    fun test_failedAttempt_restartsConsecutiveStreakBackToTenTriesLeft() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val tts = FakeTts()
+        val evaluator = FakeEvaluator()
+        val settings = MutableStateFlow(
+            ShadowingSettings(
+                accuracyThreshold = 80,
+                useDefaultSentenceLength = false,
+                maxWordsPerSentence = 1
+            )
+        )
+
+        // 3 passes (88%), then 1 fail (50%)
+        repeat(3) {
+            evaluator.queuedResults.add(
+                Result.success(
+                    PronunciationResult("ok", 88, 90, 100, listOf(WordAssessment("ok", 88, "None")))
+                )
+            )
+        }
+        evaluator.queuedResults.add(
+            Result.success(
+                PronunciationResult("bad", 50, 60, 100, listOf(WordAssessment("w4", 50, "Mispronunciation")))
+            )
+        )
+
+        val fifthAttemptGate = CompletableDeferred<RecordingOutcome>()
+        var callCount = 0
+        val recorder = object : MicRecorder {
+            override suspend fun recordUtterance(trailingSilenceMs: Long, maxDurationMs: Long): RecordingOutcome {
+                callCount++
+                return if (callCount <= 4) {
+                    RecordingOutcome.Captured(ByteArray(16), 300L)
+                } else {
+                    fifthAttemptGate.await()
+                }
+            }
+        }
+
+        val engine = ShadowingEngine(scope, tts, recorder, evaluator, settings)
+        engine.loadSession(1L, "Streak Reset Doc", listOf("w1 w2 w3 w4 w5."))
+        engine.dispatch(ShadowingAction.StartOrResume)
+        advanceUntilIdle()
+
+        // Streak must have restarted to 0 passes / 10 tries left after the failed 4th attempt
+        assertEquals(0, engine.uiState.value.consecutivePasses)
+        assertEquals(10, engine.uiState.value.triesLeftToNextLevel)
+        assertEquals(1, engine.uiState.value.currentWordsPerTurn)
+        engine.dispatch(ShadowingAction.Pause)
+    }
 }

@@ -1,6 +1,7 @@
 package com.shadowing.app.engine
 
 import com.shadowing.app.domain.model.EnginePhase
+import com.shadowing.app.domain.model.LEVEL_UP_STREAK_TARGET
 import com.shadowing.app.domain.model.MicRecorder
 import com.shadowing.app.domain.model.PronunciationResult
 import com.shadowing.app.domain.model.RecordingOutcome
@@ -26,7 +27,8 @@ class ShadowingEngine(
     private val recorder: MicRecorder,
     private val evaluator: PronunciationEvaluator,
     private val settingsFlow: StateFlow<ShadowingSettings>,
-    private val onProgressSaved: suspend (documentId: Long, sentenceIndex: Int) -> Unit = { _, _ -> }
+    private val onProgressSaved: suspend (documentId: Long, sentenceIndex: Int) -> Unit = { _, _ -> },
+    private val onLevelUpMaxWords: suspend (newMaxWords: Int) -> Unit = {}
 ) {
     private val _uiState = MutableStateFlow(ShadowingUiState())
     val uiState: StateFlow<ShadowingUiState> = _uiState.asStateFlow()
@@ -68,6 +70,8 @@ class ShadowingEngine(
                 if ((newMaxWords != appliedMaxWords || newUseDefault != appliedUseDefaultLength) && rawSentences.isNotEmpty()) {
                     appliedMaxWords = newMaxWords
                     appliedUseDefaultLength = newUseDefault
+                    val effectiveWords = if (newUseDefault) 28 else newMaxWords
+                    val progressionActive = !newUseDefault && newMaxWords < 30
                     val isIdleOrPaused = _uiState.value.phase == EnginePhase.IDLE || _uiState.value.phase == EnginePhase.PAUSED
                     if (isIdleOrPaused) {
                         sentences = com.shadowing.app.content.SentenceSegmenter.enforceMaxWords(
@@ -81,13 +85,25 @@ class ShadowingEngine(
                                 accuracyThreshold = settings.accuracyThreshold,
                                 currentSentenceIndex = safeIdx,
                                 totalSentences = sentences.size,
-                                currentSentence = sentences.getOrElse(safeIdx) { "" }
+                                currentSentence = sentences.getOrElse(safeIdx) { "" },
+                                consecutivePasses = 0,
+                                triesLeftToNextLevel = LEVEL_UP_STREAK_TARGET,
+                                currentWordsPerTurn = effectiveWords,
+                                isLevelProgressionActive = progressionActive
                             )
                         }
                         return@collect
                     }
                 }
-                _uiState.update { it.copy(accuracyThreshold = settings.accuracyThreshold) }
+                val effectiveWords = if (newUseDefault) 28 else appliedMaxWords
+                val progressionActive = !newUseDefault && appliedMaxWords < 30
+                _uiState.update {
+                    it.copy(
+                        accuracyThreshold = settings.accuracyThreshold,
+                        currentWordsPerTurn = effectiveWords,
+                        isLevelProgressionActive = progressionActive
+                    )
+                }
             }
         }
     }
@@ -111,6 +127,7 @@ class ShadowingEngine(
         pendingDrillWord = null
         isPausedByAudioFocus = false
         val safeIndex = if (this.sentences.isEmpty()) 0 else startIndex.coerceIn(0, this.sentences.lastIndex)
+        val effectiveWords = if (appliedUseDefaultLength) 28 else appliedMaxWords
         _uiState.value = ShadowingUiState(
             documentId = documentId,
             documentTitle = title,
@@ -119,7 +136,11 @@ class ShadowingEngine(
             currentSentence = this.sentences.getOrElse(safeIndex) { "" },
             phase = EnginePhase.IDLE,
             accuracyThreshold = settingsFlow.value.accuracyThreshold,
-            statusMessage = if (this.sentences.isEmpty()) "No sentences loaded" else "Ready to practice"
+            statusMessage = if (this.sentences.isEmpty()) "No sentences loaded" else "Ready to practice",
+            consecutivePasses = 0,
+            triesLeftToNextLevel = LEVEL_UP_STREAK_TARGET,
+            currentWordsPerTurn = effectiveWords,
+            isLevelProgressionActive = !appliedUseDefaultLength && appliedMaxWords < 30
         )
     }
 
@@ -396,29 +417,83 @@ class ShadowingEngine(
                         // Passed threshold!
                         tts.playEarcon(EarconType.PASS)
                         consecutiveWordFails.clear()
-                        val nextIdx = if (currentIdx < sentences.lastIndex) currentIdx + 1 else currentIdx
-                        _uiState.update {
-                            it.copy(
-                                phase = EnginePhase.ADVANCING,
-                                lastScore = score,
-                                failedWords = emptySet(),
-                                currentSentenceIndex = nextIdx,
-                                currentSentence = sentences[nextIdx],
-                                statusMessage = "Passed ($score%)!"
+
+                        val canLevelUp = !settings.useDefaultSentenceLength && appliedMaxWords < 30
+                        val newStreak = _uiState.value.consecutivePasses + 1
+
+                        if (canLevelUp && newStreak >= LEVEL_UP_STREAK_TARGET) {
+                            // 10 consecutive passes -> increase words per turn by +1 while preserving exact word offset!
+                            val completedWords = countCompletedWordsThrough(sentences, currentIdx)
+                            val totalWordsInDoc = countCompletedWordsThrough(sentences, sentences.lastIndex)
+                            val newMaxWords = (appliedMaxWords + 1).coerceAtMost(30)
+                            appliedMaxWords = newMaxWords
+                            appliedUseDefaultLength = false
+                            sentences = com.shadowing.app.content.SentenceSegmenter.enforceMaxWords(
+                                sentences = rawSentences,
+                                maxWords = newMaxWords,
+                                useDefaultFullSentences = false
                             )
-                        }
-                        onProgressSaved(_uiState.value.documentId, nextIdx)
-                        if (currentIdx == sentences.lastIndex) {
+                            onLevelUpMaxWords(newMaxWords)
+
+                            val reachedEnd = completedWords >= totalWordsInDoc
+                            val mappedIdx = if (reachedEnd || sentences.isEmpty()) {
+                                sentences.lastIndex.coerceAtLeast(0)
+                            } else {
+                                findChunkIndexForWordOffset(sentences, completedWords)
+                            }
+
                             _uiState.update {
                                 it.copy(
-                                    phase = EnginePhase.PAUSED,
-                                    statusMessage = "Completed document ($score%)!"
+                                    phase = if (reachedEnd) EnginePhase.PAUSED else EnginePhase.ADVANCING,
+                                    lastScore = score,
+                                    failedWords = emptySet(),
+                                    currentSentenceIndex = mappedIdx,
+                                    totalSentences = sentences.size,
+                                    currentSentence = sentences.getOrElse(mappedIdx) { "" },
+                                    consecutivePasses = 0,
+                                    triesLeftToNextLevel = LEVEL_UP_STREAK_TARGET,
+                                    currentWordsPerTurn = newMaxWords,
+                                    isLevelProgressionActive = newMaxWords < 30,
+                                    statusMessage = if (reachedEnd) {
+                                        "Completed & Leveled Up to $newMaxWords words ($score%)!"
+                                    } else {
+                                        "🎉 Level Up! Now $newMaxWords words per turn ($score%)!"
+                                    }
                                 )
                             }
-                            break
+                            onProgressSaved(_uiState.value.documentId, mappedIdx)
+                            if (reachedEnd) break
+                        } else {
+                            val updatedStreak = if (canLevelUp) newStreak else (newStreak % LEVEL_UP_STREAK_TARGET)
+                            val updatedTriesLeft = LEVEL_UP_STREAK_TARGET - updatedStreak
+                            val nextIdx = if (currentIdx < sentences.lastIndex) currentIdx + 1 else currentIdx
+                            _uiState.update {
+                                it.copy(
+                                    phase = EnginePhase.ADVANCING,
+                                    lastScore = score,
+                                    failedWords = emptySet(),
+                                    currentSentenceIndex = nextIdx,
+                                    currentSentence = sentences[nextIdx],
+                                    consecutivePasses = updatedStreak,
+                                    triesLeftToNextLevel = updatedTriesLeft,
+                                    currentWordsPerTurn = if (settings.useDefaultSentenceLength) 28 else appliedMaxWords,
+                                    isLevelProgressionActive = canLevelUp,
+                                    statusMessage = "Passed ($score%)!"
+                                )
+                            }
+                            onProgressSaved(_uiState.value.documentId, nextIdx)
+                            if (currentIdx == sentences.lastIndex) {
+                                _uiState.update {
+                                    it.copy(
+                                        phase = EnginePhase.PAUSED,
+                                        statusMessage = "Completed document ($score%)!"
+                                    )
+                                }
+                                break
+                            }
                         }
                     } else {
-                        // Failed threshold: check word scores and update consecutive failure counters once per unique word
+                        // Failed threshold: restart consecutive pass streak back to 0 (10 tries left)
                         val weakWords = assessment.words.filter { w ->
                             w.accuracyScore < settings.accuracyThreshold || !w.errorType.equals("None", ignoreCase = true)
                         }
@@ -436,7 +511,9 @@ class ShadowingEngine(
                         _uiState.update {
                             it.copy(
                                 lastScore = score,
-                                failedWords = weakNormalized
+                                failedWords = weakNormalized,
+                                consecutivePasses = 0,
+                                triesLeftToNextLevel = LEVEL_UP_STREAK_TARGET
                             )
                         }
 
@@ -543,5 +620,31 @@ class ShadowingEngine(
     companion object {
         fun normalizeWord(raw: String): String =
             raw.trim { !it.isLetterOrDigit() }.lowercase()
+
+        private fun wordCountOf(chunk: String): Int =
+            chunk.trim().split(Regex("\\s+")).count { token -> token.any { it.isLetterOrDigit() } }
+
+        private fun countCompletedWordsThrough(chunks: List<String>, inclusiveEndIndex: Int): Int {
+            if (chunks.isEmpty() || inclusiveEndIndex < 0) return 0
+            val bound = inclusiveEndIndex.coerceAtMost(chunks.lastIndex)
+            var sum = 0
+            for (i in 0..bound) {
+                sum += wordCountOf(chunks[i])
+            }
+            return sum
+        }
+
+        private fun findChunkIndexForWordOffset(chunks: List<String>, targetWordOffset: Int): Int {
+            if (chunks.isEmpty()) return 0
+            var cumulative = 0
+            for (i in chunks.indices) {
+                val count = wordCountOf(chunks[i])
+                if (cumulative + count > targetWordOffset) {
+                    return i
+                }
+                cumulative += count
+            }
+            return chunks.lastIndex
+        }
     }
 }
