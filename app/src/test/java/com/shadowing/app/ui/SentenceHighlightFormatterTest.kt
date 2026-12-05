@@ -43,4 +43,13 @@ class SentenceHighlightFormatterTest {
         val passedSpans = annotated.spanStyles.filter { it.item.background == androidx.compose.ui.graphics.Color.Unspecified }
         assertEquals(2, passedSpans.size)
     }
+
+    @Test
+    fun test_speechRateAndCountFormatting_snapsCleanlyAndFormatsThousands() {
+        assertEquals("1.0x", SentenceHighlightFormatter.formatSpeechRate(1.02f))
+        assertEquals("1.05x", SentenceHighlightFormatter.formatSpeechRate(1.03f))
+        assertEquals(1.0f, SentenceHighlightFormatter.stepSpeechRate(1.03f, -1), 0.001f)
+        assertEquals(1.1f, SentenceHighlightFormatter.stepSpeechRate(1.03f, 1), 0.001f)
+        assertEquals("24,130", SentenceHighlightFormatter.formatCount(24130))
+    }
 }
