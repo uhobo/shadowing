@@ -50,9 +50,13 @@ import androidx.compose.ui.unit.sp
 import com.shadowing.app.car.ShadowingAppContainer
 import com.shadowing.app.data.DocumentSummary
 import com.shadowing.app.domain.model.EnginePhase
+import com.shadowing.app.domain.model.ScoringProvider
 import com.shadowing.app.domain.model.ShadowingAction
 import com.shadowing.app.domain.model.ShadowingSettings
 import com.shadowing.app.domain.model.ShadowingUiState
+import com.shadowing.app.evaluation.AzurePronunciationEvaluator
+import com.shadowing.app.evaluation.AzurePronunciationProtocol
+import com.shadowing.app.evaluation.GeminiPronunciationProtocol
 import com.shadowing.app.tts.HighlightRange
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -207,11 +211,12 @@ fun PracticeDrivingScreen(
         null
     }
 
-    val annotatedSentence = remember(uiState.currentSentence, activeRange, uiState.failedWords) {
+    val annotatedSentence = remember(uiState.currentSentence, activeRange, uiState.failedWords, uiState.passedWords) {
         SentenceHighlightFormatter.buildAnnotatedSentence(
             sentence = uiState.currentSentence,
             activeRange = activeRange,
-            failedWords = uiState.failedWords
+            failedWords = uiState.failedWords,
+            passedWords = uiState.passedWords
         )
     }
 
@@ -222,13 +227,20 @@ fun PracticeDrivingScreen(
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            val isAzureLive = !settings.useMockEvaluator && settings.azureApiKey.isNotBlank()
-            val normalizedRegion = com.shadowing.app.evaluation.AzurePronunciationProtocol.normalizeRegion(settings.azureRegion)
+            val effectiveProvider = AzurePronunciationEvaluator.resolveEffectiveProvider(settings)
+            val normalizedRegion = AzurePronunciationProtocol.normalizeRegion(settings.azureRegion)
+            val isGeminiLive = effectiveProvider == ScoringProvider.GEMINI && settings.geminiApiKey.isNotBlank()
+            val isAzureLive = effectiveProvider == ScoringProvider.AZURE && settings.azureApiKey.isNotBlank()
+            val providerBadgeText = when {
+                isGeminiLive -> "🟢 Gemini 4 Active (${GeminiPronunciationProtocol.DEFAULT_MODEL})"
+                isAzureLive -> "🟢 Azure AI Speech Active ($normalizedRegion)"
+                else -> "🟡 Offline Demo Mode (Select Gemini 4 or Azure in Settings)"
+            }
             Text(
-                text = if (isAzureLive) "🟢 Azure AI Speech Active ($normalizedRegion)" else "🟡 Offline Demo Mode (Enable Azure in Settings)",
+                text = providerBadgeText,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
-                color = if (isAzureLive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                color = if (isGeminiLive || isAzureLive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
@@ -255,10 +267,19 @@ fun PracticeDrivingScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
+                    if (uiState.lastCoachingTip.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "💡 Tip: ${uiState.lastCoachingTip}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     if (uiState.phase == EnginePhase.WORD_DRILL && !uiState.activeDrillWord.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Micro-Drill (0.65x speed): \"${uiState.activeDrillWord}\"",
+                            text = "Error Drill (${uiState.currentDrillWordIndex + 1}/${maxOf(1, uiState.totalDrillWords)} • 0.65x): \"${uiState.activeDrillWord}\"",
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.error
@@ -269,6 +290,13 @@ fun PracticeDrivingScreen(
                         Text(
                             text = "Last Accuracy Score: $score% (Required: ${uiState.accuracyThreshold}%)",
                             style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    if (uiState.failedWords.isNotEmpty() || uiState.passedWords.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "🟢 Correct words • 🔴 Mispronounced words",
+                            style = MaterialTheme.typography.bodySmall
                         )
                     }
 
@@ -334,7 +362,7 @@ fun PracticeDrivingScreen(
             }
         }
 
-        // Synchronized On-Screen Sentence Card (bolds the word currently spoken by TTS)
+        // Synchronized On-Screen Sentence Card (or Isolated Error Breakdown View during WORD_DRILL)
         Card(
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier
@@ -349,12 +377,46 @@ fun PracticeDrivingScreen(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = annotatedSentence,
-                    fontSize = 26.sp,
-                    lineHeight = 36.sp,
-                    textAlign = TextAlign.Center
-                )
+                if (uiState.phase == EnginePhase.WORD_DRILL && !uiState.activeDrillWord.isNullOrBlank()) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "🔧 Fixing Error ${uiState.currentDrillWordIndex + 1} of ${maxOf(1, uiState.totalDrillWords)} (0.65x slow)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = uiState.activeDrillWord,
+                            fontSize = 36.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center
+                        )
+                        if (uiState.drillWordsQueue.size > 1) {
+                            Text(
+                                text = "Error words: ${uiState.drillWordsQueue.joinToString(" • ")}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        Text(
+                            text = "Return after fix: \"${uiState.currentSentence}\"",
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else {
+                    Text(
+                        text = annotatedSentence,
+                        fontSize = 26.sp,
+                        lineHeight = 36.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
 
@@ -705,7 +767,7 @@ fun SettingsScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Consecutive Word Failures Before Micro-Drill: ${settings.drillFailThreshold}",
+                    text = "Repeated Errors Before Sentence Breakdown: ${settings.drillFailThreshold}",
                     fontWeight = FontWeight.SemiBold
                 )
                 Slider(
@@ -731,71 +793,163 @@ fun SettingsScreen(
             val verifyScope = rememberCoroutineScope()
             var verifyStatus by remember { mutableStateOf("") }
             var isVerifying by remember { mutableStateOf(false) }
+            val activeProvider = AzurePronunciationEvaluator.resolveEffectiveProvider(settings)
 
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Azure AI Speech Pronunciation Assessment", fontWeight = FontWeight.SemiBold)
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Pronunciation Scoring Engine", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "Choose Gemini 4 (with clear English coaching tips), Azure AI Speech, or Offline Demo.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Offline Demo Scorer Mode (No API Key needed)")
-                    Switch(
-                        checked = settings.useMockEvaluator,
-                        onCheckedChange = { enabled ->
-                            onUpdateSettings { it.copy(useMockEvaluator = enabled) }
-                        }
-                    )
-                }
-                OutlinedTextField(
-                    value = settings.azureApiKey,
-                    onValueChange = { key ->
+                    val selectProvider: (ScoringProvider) -> Unit = { chosen ->
                         verifyStatus = ""
-                        onUpdateSettings { it.copy(azureApiKey = key) }
-                    },
-                    label = { Text("Azure Speech Subscription Key") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = settings.azureRegion,
-                    onValueChange = { reg ->
-                        verifyStatus = ""
-                        onUpdateSettings { it.copy(azureRegion = reg) }
-                    },
-                    label = { Text("Azure Region (e.g., eastus, westeurope)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = {
-                        isVerifying = true
-                        verifyStatus = "Testing connection to Azure..."
-                        verifyScope.launch {
-                            val result = ShadowingAppContainer.evaluator.verifyCredentials(
-                                apiKey = settings.azureApiKey,
-                                rawRegion = settings.azureRegion
+                        onUpdateSettings {
+                            it.copy(
+                                scoringProvider = chosen,
+                                useMockEvaluator = (chosen == ScoringProvider.MOCK)
                             )
-                            isVerifying = false
-                            result.onSuccess { msg ->
-                                verifyStatus = "✅ $msg (Azure Live Scoring Enabled)"
-                                onUpdateSettings {
-                                    it.copy(
-                                        useMockEvaluator = false,
-                                        azureRegion = com.shadowing.app.evaluation.AzurePronunciationProtocol.normalizeRegion(settings.azureRegion)
-                                    )
-                                }
-                            }.onFailure { err ->
-                                verifyStatus = "❌ Connection failed: ${err.message}"
-                            }
                         }
-                    },
-                    enabled = !isVerifying,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(if (isVerifying) "Checking Azure Key..." else "🔌 Test Azure API Key & Activate")
+                    }
+
+                    if (activeProvider == ScoringProvider.GEMINI) {
+                        Button(onClick = { selectProvider(ScoringProvider.GEMINI) }, modifier = Modifier.weight(1f)) {
+                            Text("Gemini 4", fontSize = 13.sp)
+                        }
+                    } else {
+                        OutlinedButton(onClick = { selectProvider(ScoringProvider.GEMINI) }, modifier = Modifier.weight(1f)) {
+                            Text("Gemini 4", fontSize = 13.sp)
+                        }
+                    }
+
+                    if (activeProvider == ScoringProvider.AZURE) {
+                        Button(onClick = { selectProvider(ScoringProvider.AZURE) }, modifier = Modifier.weight(1f)) {
+                            Text("Azure", fontSize = 13.sp)
+                        }
+                    } else {
+                        OutlinedButton(onClick = { selectProvider(ScoringProvider.AZURE) }, modifier = Modifier.weight(1f)) {
+                            Text("Azure", fontSize = 13.sp)
+                        }
+                    }
+
+                    if (activeProvider == ScoringProvider.MOCK) {
+                        Button(onClick = { selectProvider(ScoringProvider.MOCK) }, modifier = Modifier.weight(1f)) {
+                            Text("Demo", fontSize = 13.sp)
+                        }
+                    } else {
+                        OutlinedButton(onClick = { selectProvider(ScoringProvider.MOCK) }, modifier = Modifier.weight(1f)) {
+                            Text("Demo", fontSize = 13.sp)
+                        }
+                    }
                 }
+
+                when (activeProvider) {
+                    ScoringProvider.GEMINI -> {
+                        OutlinedTextField(
+                            value = settings.geminiApiKey,
+                            onValueChange = { key ->
+                                verifyStatus = ""
+                                onUpdateSettings { it.copy(geminiApiKey = key) }
+                            },
+                            label = { Text("Gemini API Key (Google AI Studio)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                isVerifying = true
+                                verifyStatus = "Testing connection to Gemini 4..."
+                                verifyScope.launch {
+                                    val result = ShadowingAppContainer.evaluator.verifyGeminiCredentials(
+                                        apiKey = settings.geminiApiKey
+                                    )
+                                    isVerifying = false
+                                    result.onSuccess { msg ->
+                                        verifyStatus = "✅ $msg (Coaching Tips Active)"
+                                        onUpdateSettings {
+                                            it.copy(
+                                                scoringProvider = ScoringProvider.GEMINI,
+                                                useMockEvaluator = false
+                                            )
+                                        }
+                                    }.onFailure { err ->
+                                        verifyStatus = "❌ Connection failed: ${err.message}"
+                                    }
+                                }
+                            },
+                            enabled = !isVerifying,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (isVerifying) "Checking Gemini 4 Key..." else "🔌 Test Gemini 4 API Key & Activate")
+                        }
+                    }
+
+                    ScoringProvider.AZURE -> {
+                        OutlinedTextField(
+                            value = settings.azureApiKey,
+                            onValueChange = { key ->
+                                verifyStatus = ""
+                                onUpdateSettings { it.copy(azureApiKey = key) }
+                            },
+                            label = { Text("Azure Speech Subscription Key") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = settings.azureRegion,
+                            onValueChange = { reg ->
+                                verifyStatus = ""
+                                onUpdateSettings { it.copy(azureRegion = reg) }
+                            },
+                            label = { Text("Azure Region (e.g., eastus, westeurope)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                isVerifying = true
+                                verifyStatus = "Testing connection to Azure..."
+                                verifyScope.launch {
+                                    val result = ShadowingAppContainer.evaluator.verifyCredentials(
+                                        apiKey = settings.azureApiKey,
+                                        rawRegion = settings.azureRegion
+                                    )
+                                    isVerifying = false
+                                    result.onSuccess { msg ->
+                                        verifyStatus = "✅ $msg (Azure Live Scoring Enabled)"
+                                        onUpdateSettings {
+                                            it.copy(
+                                                scoringProvider = ScoringProvider.AZURE,
+                                                useMockEvaluator = false,
+                                                azureRegion = AzurePronunciationProtocol.normalizeRegion(settings.azureRegion)
+                                            )
+                                        }
+                                    }.onFailure { err ->
+                                        verifyStatus = "❌ Connection failed: ${err.message}"
+                                    }
+                                }
+                            },
+                            enabled = !isVerifying,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (isVerifying) "Checking Azure Key..." else "🔌 Test Azure API Key & Activate")
+                        }
+                    }
+
+                    ScoringProvider.MOCK -> {
+                        Text(
+                            text = "Offline Demo Mode simulates passing scores locally without needing an internet connection or API key.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
                 if (verifyStatus.isNotBlank()) {
                     Text(
                         text = verifyStatus,

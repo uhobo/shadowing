@@ -23,4 +23,24 @@ class SentenceHighlightFormatterTest {
         assertEquals(9, boldSpans.first().start)
         assertEquals(16, boldSpans.first().end)
     }
+
+    @Test
+    fun test_buildAnnotatedSentence_colorsFailedWordsWithBackgroundAndPassedWordsGreen() {
+        val sentence = "He studied thoroughly."
+        val annotated = SentenceHighlightFormatter.buildAnnotatedSentence(
+            sentence = sentence,
+            activeRange = null,
+            failedWords = setOf("thoroughly"),
+            passedWords = setOf("he", "studied")
+        )
+
+        // Failed word "thoroughly." should have red foreground + background highlight
+        val failedSpans = annotated.spanStyles.filter { it.item.background != androidx.compose.ui.graphics.Color.Unspecified }
+        assertEquals(1, failedSpans.size)
+        assertEquals("thoroughly.", sentence.substring(failedSpans.first().start, failedSpans.first().end))
+
+        // Passed words "He" and "studied" should each have a colored span without background highlight
+        val passedSpans = annotated.spanStyles.filter { it.item.background == androidx.compose.ui.graphics.Color.Unspecified }
+        assertEquals(2, passedSpans.size)
+    }
 }

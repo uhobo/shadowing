@@ -136,4 +136,46 @@ class PronunciationEvaluatorTest {
         val mediaType = body.contentType().toString()
         assertTrue("Expected audio/wav media type, got: $mediaType", mediaType.startsWith("audio/wav"))
     }
+
+    @Test
+    fun test_geminiProtocol_buildsInteractionsAudioRequestAndParsesStructuredCoachingTip() {
+        val reqJson = GeminiPronunciationProtocol.buildInteractionRequestJson(
+            wavBytes = ByteArray(32) { 1 },
+            referenceText = "The phenomenon was thoroughly studied."
+        )
+        assertTrue(reqJson.contains("\"model\":\"gemini-4-hydrogen\""))
+        assertTrue(reqJson.contains("\"mime_type\":\"audio/wav\""))
+        assertTrue(reqJson.contains("\"mime_type\":\"application/json\""))
+
+        val sampleInteractionsResponse = """
+            {
+              "id": "v1_abc123",
+              "status": "completed",
+              "steps": [
+                {
+                  "type": "model_output",
+                  "status": "done",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "{\"recognizedText\":\"The fenomena was doroly studied\",\"accuracyScore\":64,\"fluencyScore\":75,\"completenessScore\":100,\"coachingTip\":\"Place your tongue gently between your teeth for the th in thoroughly.\",\"words\":[{\"word\":\"The\",\"accuracyScore\":95,\"errorType\":\"None\"},{\"word\":\"phenomenon\",\"accuracyScore\":52,\"errorType\":\"Mispronunciation\"},{\"word\":\"was\",\"accuracyScore\":94,\"errorType\":\"None\"},{\"word\":\"thoroughly\",\"accuracyScore\":45,\"errorType\":\"Mispronunciation\"},{\"word\":\"studied\",\"accuracyScore\":92,\"errorType\":\"None\"}]}"
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = GeminiPronunciationProtocol.parseInteractionResponseJson(sampleInteractionsResponse)
+        assertEquals(64, parsed.accuracyScore)
+        assertEquals(
+            "Place your tongue gently between your teeth for the th in thoroughly.",
+            parsed.coachingTip
+        )
+        assertEquals(5, parsed.words.size)
+        assertEquals("phenomenon", parsed.words[1].word)
+        assertEquals(52, parsed.words[1].accuracyScore)
+        assertEquals("thoroughly", parsed.words[3].word)
+        assertEquals(45, parsed.words[3].accuracyScore)
+    }
 }

@@ -39,7 +39,8 @@ class ShadowingEngine(
     private var appliedUseDefaultLength: Boolean = settingsFlow.value.useDefaultSentenceLength
     private var loopJob: Job? = null
     private val consecutiveWordFails = mutableMapOf<String, Int>()
-    private var pendingDrillWord: String? = null
+    private var consecutiveSentenceFails: Int = 0
+    private var pendingDrillWords: List<String> = emptyList()
     var isPausedByAudioFocus: Boolean = false
         private set
     private var sentenceStartedAtEpochMs = 0L
@@ -48,7 +49,6 @@ class ShadowingEngine(
         scope.launch {
             tts.activeWordRange.collect { range ->
                 _uiState.update { state ->
-                    // Only bold words in the displayed sentence during SENTENCE_PLAYBACK
                     if (state.phase == EnginePhase.SENTENCE_PLAYBACK) {
                         state.copy(
                             activeWordStart = range?.start,
@@ -124,7 +124,8 @@ class ShadowingEngine(
             useDefaultFullSentences = appliedUseDefaultLength
         )
         consecutiveWordFails.clear()
-        pendingDrillWord = null
+        consecutiveSentenceFails = 0
+        pendingDrillWords = emptyList()
         isPausedByAudioFocus = false
         val safeIndex = if (this.sentences.isEmpty()) 0 else startIndex.coerceIn(0, this.sentences.lastIndex)
         val effectiveWords = if (appliedUseDefaultLength) 28 else appliedMaxWords
@@ -172,7 +173,8 @@ class ShadowingEngine(
                 stopCurrentJob()
                 isPausedByAudioFocus = false
                 consecutiveWordFails.clear()
-                pendingDrillWord = null
+                consecutiveSentenceFails = 0
+                pendingDrillWords = emptyList()
 
                 val currentIdx = _uiState.value.currentSentenceIndex
                 if (currentIdx >= sentences.lastIndex) {
@@ -180,6 +182,9 @@ class ShadowingEngine(
                         it.copy(
                             phase = EnginePhase.PAUSED,
                             activeDrillWord = null,
+                            drillWordsQueue = emptyList(),
+                            currentDrillWordIndex = 0,
+                            totalDrillWords = 0,
                             drillAttempt = 0,
                             activeWordStart = null,
                             activeWordEnd = null,
@@ -195,9 +200,14 @@ class ShadowingEngine(
                         currentSentenceIndex = nextIndex,
                         currentSentence = sentences[nextIndex],
                         activeDrillWord = null,
+                        drillWordsQueue = emptyList(),
+                        currentDrillWordIndex = 0,
+                        totalDrillWords = 0,
                         drillAttempt = 0,
                         lastScore = null,
                         failedWords = emptySet(),
+                        passedWords = emptySet(),
+                        lastCoachingTip = "",
                         activeWordStart = null,
                         activeWordEnd = null,
                         statusMessage = "Skipped to sentence ${nextIndex + 1}"
@@ -211,9 +221,10 @@ class ShadowingEngine(
                 val elapsed = System.currentTimeMillis() - sentenceStartedAtEpochMs
                 stopCurrentJob()
                 isPausedByAudioFocus = false
-                pendingDrillWord = null
+                pendingDrillWords = emptyList()
                 val targetIndex = if (elapsed in 1..3000 && _uiState.value.currentSentenceIndex > 0) {
                     consecutiveWordFails.clear()
+                    consecutiveSentenceFails = 0
                     _uiState.value.currentSentenceIndex - 1
                 } else {
                     _uiState.value.currentSentenceIndex
@@ -223,9 +234,14 @@ class ShadowingEngine(
                         currentSentenceIndex = targetIndex,
                         currentSentence = sentences[targetIndex],
                         activeDrillWord = null,
+                        drillWordsQueue = emptyList(),
+                        currentDrillWordIndex = 0,
+                        totalDrillWords = 0,
                         drillAttempt = 0,
                         lastScore = null,
                         failedWords = emptySet(),
+                        passedWords = emptySet(),
+                        lastCoachingTip = "",
                         activeWordStart = null,
                         activeWordEnd = null,
                         statusMessage = "Repeating sentence ${targetIndex + 1}"
@@ -287,7 +303,6 @@ class ShadowingEngine(
 
         val firstError = firstOutcome.exceptionOrNull()
         if (firstError is com.shadowing.app.evaluation.AzureApiException) {
-            // Non-network API / Key / Region error: show exact message immediately without fake "Offline" retry!
             val msg = firstError.message
             _uiState.update {
                 it.copy(
@@ -297,11 +312,10 @@ class ShadowingEngine(
                     statusMessage = msg
                 )
             }
-            tts.speak("Azure configuration error. Please check your API key and region in Settings.", speechRate)
+            tts.speak("Configuration error. Please check your API key in Settings.", speechRate)
             return null
         }
 
-        // Spec §8 Builder Call #4: on network error, announce "Connection lost, retrying" once and retry captured WAV
         _uiState.update {
             it.copy(
                 phase = EnginePhase.FEEDBACK_RETRY,
@@ -317,7 +331,6 @@ class ShadowingEngine(
 
         val secondError = secondOutcome.exceptionOrNull()
         val detail = secondError?.message?.take(80) ?: "No internet"
-        // Failed twice -> announce offline escape hatch and pause without crashing
         _uiState.update {
             it.copy(
                 phase = EnginePhase.PAUSED,
@@ -336,10 +349,10 @@ class ShadowingEngine(
             val currentIdx = _uiState.value.currentSentenceIndex
             val sentence = sentences[currentIdx]
 
-            val drillWord = pendingDrillWord
-            if (drillWord != null) {
-                val keepRunning = runWordMicroDrill(drillWord, settings)
-                pendingDrillWord = null
+            val drillBatch = pendingDrillWords
+            if (drillBatch.isNotEmpty()) {
+                val keepRunning = runErrorWordsBreakdownDrill(drillBatch, settings)
+                pendingDrillWords = emptyList()
                 if (!keepRunning) break
                 continue
             }
@@ -351,6 +364,9 @@ class ShadowingEngine(
                     currentSentence = sentence,
                     phase = EnginePhase.SENTENCE_PLAYBACK,
                     activeDrillWord = null,
+                    drillWordsQueue = emptyList(),
+                    currentDrillWordIndex = 0,
+                    totalDrillWords = 0,
                     drillAttempt = 0,
                     statusMessage = "Listening to sentence..."
                 )
@@ -417,12 +433,12 @@ class ShadowingEngine(
                         // Passed threshold!
                         tts.playEarcon(EarconType.PASS)
                         consecutiveWordFails.clear()
+                        consecutiveSentenceFails = 0
 
                         val canLevelUp = !settings.useDefaultSentenceLength && appliedMaxWords < 30
                         val newStreak = _uiState.value.consecutivePasses + 1
 
                         if (canLevelUp && newStreak >= LEVEL_UP_STREAK_TARGET) {
-                            // 10 consecutive passes -> increase words per turn by +1 while preserving exact word offset!
                             val completedWords = countCompletedWordsThrough(sentences, currentIdx)
                             val totalWordsInDoc = countCompletedWordsThrough(sentences, sentences.lastIndex)
                             val newMaxWords = (appliedMaxWords + 1).coerceAtMost(30)
@@ -447,6 +463,8 @@ class ShadowingEngine(
                                     phase = if (reachedEnd) EnginePhase.PAUSED else EnginePhase.ADVANCING,
                                     lastScore = score,
                                     failedWords = emptySet(),
+                                    passedWords = emptySet(),
+                                    lastCoachingTip = "",
                                     currentSentenceIndex = mappedIdx,
                                     totalSentences = sentences.size,
                                     currentSentence = sentences.getOrElse(mappedIdx) { "" },
@@ -472,6 +490,8 @@ class ShadowingEngine(
                                     phase = EnginePhase.ADVANCING,
                                     lastScore = score,
                                     failedWords = emptySet(),
+                                    passedWords = emptySet(),
+                                    lastCoachingTip = "",
                                     currentSentenceIndex = nextIdx,
                                     currentSentence = sentences[nextIdx],
                                     consecutivePasses = updatedStreak,
@@ -493,12 +513,15 @@ class ShadowingEngine(
                             }
                         }
                     } else {
-                        // Failed threshold: restart consecutive pass streak back to 0 (10 tries left)
+                        // Failed threshold: restart streak, update visual failed/passed words, and check 3-error breakdown
+                        consecutiveSentenceFails++
                         val weakWords = assessment.words.filter { w ->
                             w.accuracyScore < settings.accuracyThreshold || !w.errorType.equals("None", ignoreCase = true)
                         }
-                        val weakNormalized = weakWords.map { normalizeWord(it.word) }.filter { it.isNotEmpty() }.toSet()
+                        val weakOrdered = weakWords.map { normalizeWord(it.word) }.filter { it.isNotEmpty() }.distinct()
+                        val weakNormalized = weakOrdered.toSet()
                         val allNormalizedInTurn = assessment.words.map { normalizeWord(it.word) }.filter { it.isNotEmpty() }.toSet()
+                        val passedNormalized = allNormalizedInTurn - weakNormalized
 
                         for (norm in allNormalizedInTurn) {
                             if (norm in weakNormalized) {
@@ -508,23 +531,31 @@ class ShadowingEngine(
                             }
                         }
 
+                        val tip = assessment.coachingTip.trim()
                         _uiState.update {
                             it.copy(
                                 lastScore = score,
                                 failedWords = weakNormalized,
+                                passedWords = passedNormalized,
+                                lastCoachingTip = tip,
                                 consecutivePasses = 0,
                                 triesLeftToNextLevel = LEVEL_UP_STREAK_TARGET
                             )
                         }
 
-                        val drillCandidate = weakWords
-                            .filter { (consecutiveWordFails[normalizeWord(it.word)] ?: 0) >= settings.drillFailThreshold }
-                            .minByOrNull { it.accuracyScore }
-                            ?.word
-                            ?.let { normalizeWord(it) }
+                        // Collect ALL error words that hit drillFailThreshold (default 3) in sentence order
+                        val repeatedErrorWords = weakOrdered.filter { norm ->
+                            (consecutiveWordFails[norm] ?: 0) >= settings.drillFailThreshold
+                        }
+                        val breakdownWords = when {
+                            repeatedErrorWords.isNotEmpty() -> repeatedErrorWords
+                            consecutiveSentenceFails >= settings.drillFailThreshold && weakOrdered.isNotEmpty() -> weakOrdered
+                            else -> emptyList()
+                        }
 
-                        if (!drillCandidate.isNullOrEmpty()) {
-                            pendingDrillWord = drillCandidate
+                        if (breakdownWords.isNotEmpty()) {
+                            // Break down the sentence and work on the error words ONLY (if sentence has >1 word or single word needs slow drill)
+                            pendingDrillWords = breakdownWords
                         } else {
                             _uiState.update {
                                 it.copy(
@@ -534,12 +565,17 @@ class ShadowingEngine(
                                     statusMessage = "Score: $score% (Goal ${settings.accuracyThreshold}%)"
                                 )
                             }
-                            val feedbackSpeech = if (weakNormalized.isNotEmpty()) {
-                                "$score percent. Watch: ${weakNormalized.take(3).joinToString(", ")}."
+                            val baseFeedback = if (weakOrdered.isNotEmpty()) {
+                                "$score percent. Watch: ${weakOrdered.take(3).joinToString(", ")}."
                             } else {
                                 "$score percent. Try again."
                             }
-                            tts.speak(feedbackSpeech, settings.speechRate)
+                            val fullFeedbackSpeech = if (tip.isNotEmpty()) {
+                                "$baseFeedback Tip: $tip"
+                            } else {
+                                baseFeedback
+                            }
+                            tts.speak(fullFeedbackSpeech, settings.speechRate)
                         }
                     }
                 }
@@ -547,73 +583,106 @@ class ShadowingEngine(
         }
     }
 
-    private suspend fun CoroutineScope.runWordMicroDrill(
-        targetWord: String,
+    private suspend fun CoroutineScope.runErrorWordsBreakdownDrill(
+        errorWords: List<String>,
         settings: ShadowingSettings
     ): Boolean {
+        val introText = if (errorWords.size == 1) {
+            "Let's practice: ${errorWords.first()}"
+        } else {
+            "Let's break down the sentence and fix: ${errorWords.joinToString(", ")}."
+        }
+
         _uiState.update {
             it.copy(
                 phase = EnginePhase.WORD_DRILL,
-                activeDrillWord = targetWord,
+                activeDrillWord = errorWords.first(),
+                drillWordsQueue = errorWords,
+                currentDrillWordIndex = 0,
+                totalDrillWords = errorWords.size,
                 drillAttempt = 1,
                 activeWordStart = null,
                 activeWordEnd = null,
-                statusMessage = "Word Drill: $targetWord"
+                statusMessage = "Error Breakdown (1/${errorWords.size}): ${errorWords.first()}"
             )
         }
-        tts.speak("Let's practice: $targetWord", settings.speechRate)
+        tts.speak(introText, settings.speechRate)
 
-        var attempt = 1
-        while (isActive && attempt <= settings.maxDrillAttempts) {
-            _uiState.update {
-                it.copy(
-                    phase = EnginePhase.WORD_DRILL,
-                    activeDrillWord = targetWord,
-                    drillAttempt = attempt,
-                    activeWordStart = null,
-                    activeWordEnd = null,
-                    statusMessage = "Drill ($attempt/${settings.maxDrillAttempts}): $targetWord"
-                )
-            }
-            tts.speak(targetWord, settings.drillSpeechRate)
-            if (!isActive) return false
-
-            tts.playEarcon(EarconType.LISTEN_START)
-            val rec = recorder.recordUtterance(
-                trailingSilenceMs = 800L,
-                maxDurationMs = 4000L
-            )
-            if (!isActive) return false
-
-            if (rec is RecordingOutcome.Captured) {
-                tts.playEarcon(EarconType.CAPTURED)
-                val eval = evaluateWithSingleRetry(rec.wavBytes, targetWord, settings.speechRate)
-                    ?: return false
-                val wordScore = eval.accuracyScore
-                if (wordScore >= settings.accuracyThreshold) {
-                    tts.playEarcon(EarconType.PASS)
-                    consecutiveWordFails[normalizeWord(targetWord)] = 0
-                    _uiState.update {
-                        it.copy(
-                            activeDrillWord = null,
-                            drillAttempt = 0,
-                            statusMessage = "Word passed ($wordScore%)! Back to sentence."
-                        )
-                    }
-                    return true
+        for ((wordIndex, targetWord) in errorWords.withIndex()) {
+            var attempt = 1
+            while (isActive && attempt <= settings.maxDrillAttempts) {
+                _uiState.update {
+                    it.copy(
+                        phase = EnginePhase.WORD_DRILL,
+                        activeDrillWord = targetWord,
+                        drillWordsQueue = errorWords,
+                        currentDrillWordIndex = wordIndex,
+                        totalDrillWords = errorWords.size,
+                        drillAttempt = attempt,
+                        activeWordStart = null,
+                        activeWordEnd = null,
+                        statusMessage = "Error ${wordIndex + 1}/${errorWords.size} (Try $attempt): \"$targetWord\""
+                    )
                 }
+                tts.speak(targetWord, settings.drillSpeechRate)
+                if (!isActive) return false
+
+                tts.playEarcon(EarconType.LISTEN_START)
+                val rec = recorder.recordUtterance(
+                    trailingSilenceMs = 900L,
+                    maxDurationMs = 4500L
+                )
+                if (!isActive) return false
+
+                if (rec is RecordingOutcome.Captured) {
+                    tts.playEarcon(EarconType.CAPTURED)
+                    val eval = evaluateWithSingleRetry(rec.wavBytes, targetWord, settings.speechRate)
+                        ?: return false
+                    val wordScore = eval.accuracyScore
+                    val tip = eval.coachingTip.trim()
+
+                    if (wordScore >= settings.accuracyThreshold) {
+                        tts.playEarcon(EarconType.PASS)
+                        consecutiveWordFails[normalizeWord(targetWord)] = 0
+                        _uiState.update {
+                            it.copy(
+                                lastScore = wordScore,
+                                lastCoachingTip = "",
+                                statusMessage = "Fixed \"$targetWord\" ($wordScore%)!"
+                            )
+                        }
+                        break
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                lastScore = wordScore,
+                                lastCoachingTip = tip,
+                                statusMessage = "\"$targetWord\": $wordScore% — try again slowly"
+                            )
+                        }
+                        if (tip.isNotEmpty() && attempt < settings.maxDrillAttempts) {
+                            tts.speak(tip, settings.speechRate)
+                        }
+                    }
+                }
+                attempt++
             }
-            attempt++
+            consecutiveWordFails[normalizeWord(targetWord)] = 0
         }
 
-        consecutiveWordFails[normalizeWord(targetWord)] = 0
+        consecutiveSentenceFails = 0
         _uiState.update {
             it.copy(
                 activeDrillWord = null,
+                drillWordsQueue = emptyList(),
+                currentDrillWordIndex = 0,
+                totalDrillWords = 0,
                 drillAttempt = 0,
-                statusMessage = "Returning to full sentence."
+                lastCoachingTip = "",
+                statusMessage = "Errors fixed! Returning to original sentence."
             )
         }
+        tts.speak("Good, back to the full sentence.", settings.speechRate)
         return true
     }
 

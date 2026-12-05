@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.shadowing.app.content.IngestedDocument
 import com.shadowing.app.content.SentenceSegmenter
+import com.shadowing.app.domain.model.ScoringProvider
 import com.shadowing.app.domain.model.ShadowingSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,41 +46,60 @@ class SettingsRepository(
         val DRILL_FAIL_THRESHOLD = intPreferencesKey("drill_fail_threshold")
         val MAX_DRILL_ATTEMPTS = intPreferencesKey("max_drill_attempts")
         val DRILL_SPEECH_RATE = floatPreferencesKey("drill_speech_rate")
+        val SCORING_PROVIDER = stringPreferencesKey("scoring_provider")
         val AZURE_API_KEY = stringPreferencesKey("azure_api_key")
         val AZURE_REGION = stringPreferencesKey("azure_region")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         val USE_MOCK_EVALUATOR = booleanPreferencesKey("use_mock_evaluator")
+    }
+
+    private fun parseProvider(raw: String?, useMockFallback: Boolean): ScoringProvider {
+        return when (raw) {
+            ScoringProvider.GEMINI.name -> ScoringProvider.GEMINI
+            ScoringProvider.AZURE.name -> ScoringProvider.AZURE
+            ScoringProvider.MOCK.name -> ScoringProvider.MOCK
+            else -> if (useMockFallback) ScoringProvider.MOCK else ScoringProvider.AZURE
+        }
     }
 
     val settingsFlow: StateFlow<ShadowingSettings> = context.dataStore.data
         .map { prefs ->
+            val useMock = prefs[Keys.USE_MOCK_EVALUATOR] ?: true
+            val provider = parseProvider(prefs[Keys.SCORING_PROVIDER], useMock)
             ShadowingSettings(
                 accuracyThreshold = prefs[Keys.ACCURACY_THRESHOLD] ?: 80,
                 speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
                 useDefaultSentenceLength = prefs[Keys.USE_DEFAULT_SENTENCE_LENGTH] ?: true,
                 maxWordsPerSentence = prefs[Keys.MAX_WORDS_PER_SENTENCE] ?: 28,
-                drillFailThreshold = prefs[Keys.DRILL_FAIL_THRESHOLD] ?: 2,
-                maxDrillAttempts = prefs[Keys.MAX_DRILL_ATTEMPTS] ?: 3,
+                drillFailThreshold = prefs[Keys.DRILL_FAIL_THRESHOLD] ?: 3,
+                maxDrillAttempts = prefs[Keys.MAX_DRILL_ATTEMPTS] ?: 5,
                 drillSpeechRate = prefs[Keys.DRILL_SPEECH_RATE] ?: 0.65f,
+                scoringProvider = provider,
                 azureApiKey = prefs[Keys.AZURE_API_KEY] ?: "",
                 azureRegion = prefs[Keys.AZURE_REGION] ?: "eastus",
-                useMockEvaluator = prefs[Keys.USE_MOCK_EVALUATOR] ?: true
+                geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
+                useMockEvaluator = provider == ScoringProvider.MOCK
             )
         }
         .stateIn(scope, SharingStarted.Eagerly, ShadowingSettings())
 
     suspend fun updateSettings(transform: (ShadowingSettings) -> ShadowingSettings) {
         context.dataStore.edit { prefs ->
+            val currentUseMock = prefs[Keys.USE_MOCK_EVALUATOR] ?: true
+            val currentProvider = parseProvider(prefs[Keys.SCORING_PROVIDER], currentUseMock)
             val current = ShadowingSettings(
                 accuracyThreshold = prefs[Keys.ACCURACY_THRESHOLD] ?: 80,
                 speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
                 useDefaultSentenceLength = prefs[Keys.USE_DEFAULT_SENTENCE_LENGTH] ?: true,
                 maxWordsPerSentence = prefs[Keys.MAX_WORDS_PER_SENTENCE] ?: 28,
-                drillFailThreshold = prefs[Keys.DRILL_FAIL_THRESHOLD] ?: 2,
-                maxDrillAttempts = prefs[Keys.MAX_DRILL_ATTEMPTS] ?: 3,
+                drillFailThreshold = prefs[Keys.DRILL_FAIL_THRESHOLD] ?: 3,
+                maxDrillAttempts = prefs[Keys.MAX_DRILL_ATTEMPTS] ?: 5,
                 drillSpeechRate = prefs[Keys.DRILL_SPEECH_RATE] ?: 0.65f,
+                scoringProvider = currentProvider,
                 azureApiKey = prefs[Keys.AZURE_API_KEY] ?: "",
                 azureRegion = prefs[Keys.AZURE_REGION] ?: "eastus",
-                useMockEvaluator = prefs[Keys.USE_MOCK_EVALUATOR] ?: true
+                geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
+                useMockEvaluator = currentProvider == ScoringProvider.MOCK
             )
             val updated = transform(current)
             prefs[Keys.ACCURACY_THRESHOLD] = updated.accuracyThreshold.coerceIn(50, 98)
@@ -87,11 +107,13 @@ class SettingsRepository(
             prefs[Keys.USE_DEFAULT_SENTENCE_LENGTH] = updated.useDefaultSentenceLength
             prefs[Keys.MAX_WORDS_PER_SENTENCE] = updated.maxWordsPerSentence.coerceIn(1, 30)
             prefs[Keys.DRILL_FAIL_THRESHOLD] = updated.drillFailThreshold.coerceIn(1, 5)
-            prefs[Keys.MAX_DRILL_ATTEMPTS] = updated.maxDrillAttempts.coerceIn(1, 5)
+            prefs[Keys.MAX_DRILL_ATTEMPTS] = updated.maxDrillAttempts.coerceIn(1, 8)
             prefs[Keys.DRILL_SPEECH_RATE] = updated.drillSpeechRate.coerceIn(0.4f, 1.0f)
+            prefs[Keys.SCORING_PROVIDER] = updated.scoringProvider.name
             prefs[Keys.AZURE_API_KEY] = updated.azureApiKey.trim()
             prefs[Keys.AZURE_REGION] = updated.azureRegion.trim().ifEmpty { "eastus" }
-            prefs[Keys.USE_MOCK_EVALUATOR] = updated.useMockEvaluator
+            prefs[Keys.GEMINI_API_KEY] = updated.geminiApiKey.trim()
+            prefs[Keys.USE_MOCK_EVALUATOR] = (updated.scoringProvider == ScoringProvider.MOCK)
         }
     }
 }

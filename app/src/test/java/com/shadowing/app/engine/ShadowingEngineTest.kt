@@ -705,4 +705,91 @@ class ShadowingEngineTest {
         assertEquals(1, engine.uiState.value.currentWordsPerTurn)
         engine.dispatch(ShadowingAction.Pause)
     }
+
+    @Test
+    fun test_threeRepeatedErrors_speaksCoachingTipDrillsAllErrorWordsOnlyThenReturnsToOriginalSentence() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val tts = FakeTts()
+        val evaluator = FakeEvaluator()
+        // Default settings: drillFailThreshold = 3
+        val settings = MutableStateFlow(ShadowingSettings(accuracyThreshold = 80))
+
+        val sentenceText = "The phenomenon was thoroughly studied."
+        val failWithTwoErrorsAndTip = Result.success(
+            PronunciationResult(
+                recognizedText = "The fenomena was doroly studied.",
+                accuracyScore = 62,
+                fluencyScore = 72,
+                completenessScore = 100,
+                coachingTip = "Put your tongue gently between your teeth for thoroughly.",
+                words = listOf(
+                    WordAssessment("The", 95, "None"),
+                    WordAssessment("phenomenon", 50, "Mispronunciation"),
+                    WordAssessment("was", 95, "None"),
+                    WordAssessment("thoroughly", 45, "Mispronunciation"),
+                    WordAssessment("studied", 92, "None")
+                )
+            )
+        )
+
+        // 3 consecutive failures on the sentence -> triggers breakdown of BOTH error words ("phenomenon" and "thoroughly")
+        evaluator.queuedResults.add(failWithTwoErrorsAndTip)
+        evaluator.queuedResults.add(failWithTwoErrorsAndTip)
+        evaluator.queuedResults.add(failWithTwoErrorsAndTip)
+
+        // Next 2 evaluations are inside the error-breakdown drill: first "phenomenon" passes, then "thoroughly" passes
+        evaluator.queuedResults.add(
+            Result.success(
+                PronunciationResult("phenomenon", 88, 90, 100, listOf(WordAssessment("phenomenon", 88, "None")))
+            )
+        )
+        evaluator.queuedResults.add(
+            Result.success(
+                PronunciationResult("thoroughly", 91, 90, 100, listOf(WordAssessment("thoroughly", 91, "None")))
+            )
+        )
+
+        val returnToOriginalGate = CompletableDeferred<RecordingOutcome>()
+        var callCount = 0
+        val recorder = object : MicRecorder {
+            override suspend fun recordUtterance(trailingSilenceMs: Long, maxDurationMs: Long): RecordingOutcome {
+                callCount++
+                // 3 sentence tries + 2 error-word drill tries = 5 captures, then block when back on original sentence
+                return if (callCount <= 5) {
+                    RecordingOutcome.Captured(ByteArray(16), 500L)
+                } else {
+                    returnToOriginalGate.await()
+                }
+            }
+        }
+
+        val engine = ShadowingEngine(scope, tts, recorder, evaluator, settings)
+        engine.loadSession(1L, "Breakdown Doc", listOf(sentenceText, "Second sentence."))
+        engine.dispatch(ShadowingAction.StartOrResume)
+        advanceUntilIdle()
+
+        // 1. Spoke the simple English coaching tip during retries
+        assertTrue(
+            "Expected TTS to speak coachingTip",
+            tts.spokenLog.any { it.first.contains("Put your tongue gently between your teeth", ignoreCase = true) }
+        )
+        // 2. Broke down the sentence after 3 failures and drilled BOTH error words ("phenomenon" AND "thoroughly") only
+        assertEquals(
+            listOf(
+                sentenceText,
+                sentenceText,
+                sentenceText,
+                "phenomenon",
+                "thoroughly"
+            ),
+            evaluator.evaluatedReferences
+        )
+        // 3. Once both error words were corrected, returned to the original sentence at index 0!
+        assertEquals(0, engine.uiState.value.currentSentenceIndex)
+        assertEquals(sentenceText, engine.uiState.value.currentSentence)
+        assertEquals(null, engine.uiState.value.activeDrillWord)
+        assertEquals(EnginePhase.LISTENING, engine.uiState.value.phase)
+        engine.dispatch(ShadowingAction.Pause)
+    }
 }

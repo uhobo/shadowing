@@ -11,25 +11,39 @@ import com.shadowing.app.tts.HighlightRange
 import com.shadowing.app.tts.WordRangeTracker
 
 object SentenceHighlightFormatter {
-    private val FailedWordColor = Color(0xFFFF6B6B)
+    private val FailedWordColor = Color(0xFFFF5252)
+    private val FailedWordBgColor = Color(0x33FF5252)
+    private val PassedWordColor = Color(0xFF4CAF50)
 
     fun buildAnnotatedSentence(
         sentence: String,
         activeRange: HighlightRange?,
-        failedWords: Set<String>
+        failedWords: Set<String>,
+        passedWords: Set<String> = emptySet()
     ): AnnotatedString = buildAnnotatedString {
         append(sentence)
 
-        if (failedWords.isNotEmpty()) {
+        if (failedWords.isNotEmpty() || passedWords.isNotEmpty()) {
             val wordRanges = WordRangeTracker.extractWordRanges(sentence)
             for (range in wordRanges) {
                 val token = sentence.substring(range.start, range.end)
                 val normalized = ShadowingEngine.normalizeWord(token)
+                if (normalized.isEmpty()) continue
+
                 if (normalized in failedWords) {
                     addStyle(
                         style = SpanStyle(
                             color = FailedWordColor,
+                            background = FailedWordBgColor,
                             textDecoration = TextDecoration.Underline
+                        ),
+                        start = range.start,
+                        end = range.end
+                    )
+                } else if (normalized in passedWords) {
+                    addStyle(
+                        style = SpanStyle(
+                            color = PassedWordColor
                         ),
                         start = range.start,
                         end = range.end
